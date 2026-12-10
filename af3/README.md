@@ -280,22 +280,6 @@ bfloat16). The contacts are worth 9 Å on the natural protein and almost nothing
 folds from its sequence alone - which is why the gate's contact case is a natural protein (5CAJ: pLDDT 27 without
 its contact list, 91 with).
 
-### Directional ipSAE regression
-
-For protein complexes, compare the emitted PAE of two runs with the same checkpoint, input, and sample seeds.
-The gate takes one full confidence JSON file per run or two directories with matching `*_confidences.json` names.
-Multi-pose directories are checked file by file. The default cutoff is `PAE < 10` Å and the default tolerance
-is `1e-4` absolute ipSAE in each direction. The gate reports how many reference outputs have a nonzero score.
-
-```bash
-python3 af3/test_ipsae_gate.py
-python3 af3/ipsae_gate.py reference/ candidate/ --chains A B --atol 1e-4
-```
-
-This test is for protein chains with one token per residue. It uses the PAE precision in the JSON file, which
-can affect which pairs lie below the cutoff. The unit tests use synthetic matrices to check the two directions,
-the cutoff, and the per-anchor distance scale. [Dunbrack ipSAE reference](https://github.com/DunbrackLab/IPSAE/tree/6174cf9e71cb1bd660cc805856a18c4871a6dec3)
-
 ## Speed
 
 Against each model's own code on an A100-SXM4-40GB: warm (weights resident), single sequence, 4 trunk passes (3
