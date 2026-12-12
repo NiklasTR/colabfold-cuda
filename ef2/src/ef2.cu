@@ -66,10 +66,97 @@ static std::string writeWarmInput(int T, int A) {
   return dir;
 }
 
+// --save-trunk: the trunk's latents in madaba's microscaled form (madaba.artifacts.design.quantize_trunk, "int8-b32"):
+// one float16 scale a block of 32 channels, fp16(max|x| / 127), and int8 codes clip(rint(x / scale), -127, 127), an
+// all-zero block's codes 0. ESMFold2's trunk has no single track, so the single is the language model's per-token state
+// (the shim's [T, 256], which z_init is built from) and the pair the trunk's last pass, z [T, T, 256], unsymmetrised.
+// Beside the structure: <out>_trunk_{s,z}_q8.npy (int8), <out>_trunk_{s,z}_scale.npy (float16) and
+// <out>_trunk_detail.json; --save-trunk=f32 adds the float32 tensors, <out>_trunk_{s,z}.npy, to check the codes against
+// madaba's own quantiser (bit for bit: no fast math in this port, so the division and rint are IEEE's, as numpy's)
+// (checked bit for bit on MDM2 1-125, an f32 pair; the bf16 pair - EF2_Z16, past ~2,000 tokens on a 96 GB card - is untested)
+static std::string TRUNK_MODEL = "esmfold2";
+__global__ void quantizeB32K(const void* x, bool bf16, size_t nBlocks, int8_t* codes, __half* scales, int* bad) {
+  size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= nBlocks) return;
+  float v[32], m = 0.f; bool finite = true;
+  for (int k = 0; k < 32; ++k) {
+    size_t i = b * 32 + k;
+    v[k] = bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x)[i]) : reinterpret_cast<const float*>(x)[i];
+    finite = finite && isfinite(v[k]); m = fmaxf(m, fabsf(v[k]));
+  }
+  const __half h = __float2half_rn(m / 127.f);
+  const float w = __half2float(h);
+  if (!finite || isinf(w)) atomicExch(bad, 1);
+  scales[b] = h;
+  for (int k = 0; k < 32; ++k) codes[b * 32 + k] = w > 0.f ? (int8_t)fminf(fmaxf(rintf(v[k] / w), -127.f), 127.f) : (int8_t)0;
+}
+static void writeNpyAs(const std::string& path, const void* data, size_t bytes, const char* descr, const std::vector<size_t>& shape) {
+  std::string dims;
+  for (size_t k = 0; k < shape.size(); ++k) dims += std::to_string(shape[k]) + (shape.size() == 1 || k + 1 < shape.size() ? "," : "");
+  std::string header = std::string("{'descr': '") + descr + "', 'fortran_order': False, 'shape': (" + dims + "), }";
+  header += std::string((64 - (10 + header.size() + 1) % 64) % 64, ' ') + "\n";
+  FILE* f = fopen((path + ".tmp").c_str(), "wb");
+  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1); }
+  fwrite("\x93NUMPY\x01\x00", 1, 8, f);
+  uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
+  fwrite(header.data(), 1, header.size(), f);
+  fwrite(data, 1, bytes, f);
+  fclose(f);
+  rename((path + ".tmp").c_str(), path.c_str());
+}
+// one tensor [rows, width] (f32, or bf16: the trunk's pair under EF2_Z16) as codes and scales, a chunk of blocks at a time
+static bool saveTrunkTensor(const std::string& base, const char* name, const void* x, bool bf16, std::vector<size_t> shape, bool f32) {
+  size_t n = 1; for (size_t d : shape) n *= d;
+  const size_t width = shape.back(), nb = n / 32, chunk = (size_t)1 << 20;
+  std::vector<int8_t> codes(n); std::vector<__half> scales(nb);
+  int8_t* dc = dallocT<int8_t>(std::min(nb, chunk) * 32); __half* ds = dallocT<__half>(std::min(nb, chunk)); int* bad = dallocT<int>(1);
+  CK(cudaMemsetAsync(bad, 0, sizeof(int), STREAM));
+  const size_t esize = bf16 ? 2 : 4;
+  for (size_t b0 = 0; b0 < nb; b0 += chunk) {
+    const size_t cnt = std::min(chunk, nb - b0);
+    quantizeB32K<<<blocks(cnt), 256, 0, STREAM>>>(reinterpret_cast<const char*>(x) + b0 * 32 * esize, bf16, cnt, dc, ds, bad);
+    CK(cudaMemcpyAsync(codes.data() + b0 * 32, dc, cnt * 32, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(scales.data() + b0, ds, cnt * 2, cudaMemcpyDeviceToHost, STREAM));
+  }
+  int badHost = 0;
+  CK(cudaMemcpyAsync(&badHost, bad, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  for (void* p : { (void*)dc, (void*)ds, (void*)bad }) CK(cudaFree(p));
+  if (badHost) { fprintf(stderr, "--save-trunk: the trunk's %s is not finite, or past float16's scale - nothing written\n", name); return false; }
+  writeNpyAs(base + "_trunk_" + name + "_q8.npy", codes.data(), n, "|i1", shape);
+  std::vector<size_t> sshape = shape; sshape.back() = width / 32;
+  writeNpyAs(base + "_trunk_" + name + "_scale.npy", scales.data(), nb * 2, "<f2", sshape);
+  if (f32) {
+    std::vector<float> v(n);
+    if (bf16) {
+      std::vector<uint16_t> h(n);
+      CK(cudaMemcpy(h.data(), x, n * 2, cudaMemcpyDeviceToHost));
+      for (size_t i = 0; i < n; ++i) { uint32_t u = (uint32_t)h[i] << 16; memcpy(&v[i], &u, 4); }
+    } else CK(cudaMemcpy(v.data(), x, n * 4, cudaMemcpyDeviceToHost));
+    writeNpyAs(base + "_trunk_" + name + ".npy", v.data(), n * 4, "<f4", shape);
+  }
+  return true;
+}
+static bool saveTrunk(const std::string& out, const std::string& mode, int T, int C, const float* s, const float* z, bool z16, int passes) {
+  if (C % 32) { fprintf(stderr, "--save-trunk: a pair of %d channels is not blocks of 32\n", C); return false; }
+  std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
+    ? out.substr(0, out.size() - 4) : out;
+  const bool f32 = mode == "f32";
+  if (!saveTrunkTensor(base, "s", s, false, { (size_t)T, (size_t)C }, f32)) return false;
+  if (!saveTrunkTensor(base, "z", z, z16, { (size_t)T, (size_t)T, (size_t)C }, f32)) return false;
+  // (madaba's trunk_detail: its keys sorted, as json.dumps(..., sort_keys=True) writes them)
+  char detail[512];
+  snprintf(detail, sizeof detail, "{\"block\": 32, \"channels\": %d, \"encoding\": \"int8-b32\", \"model\": \"%s\", \"pair\": \"z\", "
+           "\"pair_storage\": \"%s\", \"passes\": %d, \"recycles\": %d, \"single\": \"lm\", \"tokens\": %d}\n",
+           C, TRUNK_MODEL.c_str(), z16 ? "bf16" : "f32", passes, passes - 1, T);
+  writeWhole(base + "_trunk_detail.json", detail, strlen(detail));
+  printf("trunk latents written: %s_trunk_*\n", base.c_str());
+  return true;
+}
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; std::string saveTrunk; };     // (--save-trunk[=int8|f32]: "" off)     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -166,6 +253,10 @@ static int foldInput(const Opts& o, bool warm) {
   const bool splitOne = mg::WORLD == 1 && FAST && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
 #endif
   const bool split = mg::WORLD > 1 || splitOne;
+  if (!o.saveTrunk.empty() && !warm && split) {
+    fprintf(stderr, "--save-trunk: not with a sharded trunk yet (--gpus, or a pair too large for one card's whole f32 path)\n");
+    return 1;
+  }
   EF2_SPLIT = split;
   if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
@@ -222,6 +313,11 @@ static int foldInput(const Opts& o, bool warm) {
                 });
   CK(cudaStreamSynchronize(STREAM));
   say("language model %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  float* sKeep = nullptr;       // (--save-trunk: the shim's per-token state, before its scratch is released)
+  if (!o.saveTrunk.empty() && !warm && out != "/dev/null") {
+    sKeep = dalloc((size_t)T * e.pair);
+    CK(cudaMemcpyAsync(sKeep, scratch<float>("shim.tokens", (size_t)T * e.pair), (size_t)T * e.pair * 4, cudaMemcpyDeviceToDevice, STREAM));
+  }
   // the resident tower is idle until the next fold: on a card without room beside it for the trunk's three pairs
   // (z_init, z and the injection) it leaves the device, and the next fold reads it back (1,500 tokens on a T4 ran out
   // with it held: 6.4 GB of codes beside four 2.3 GB pairs)
@@ -338,6 +434,11 @@ static int foldInput(const Opts& o, bool warm) {
   CK(cudaStreamSynchronize(STREAM));
   say("trunk %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   mem("trunk");
+  if (sKeep) {
+    const bool ok = saveTrunk(out, o.saveTrunk, T, C, sKeep, z, EF2_Z16, passes);
+    CK(cudaFree(sKeep)); sKeep = nullptr;
+    if (!ok) return 1;
+  }
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
   for (float* p : { ziRows, ziCols, sTok }) if (p) CK(cudaFree(p));
   if (tight) releaseScratch();
@@ -513,7 +614,7 @@ static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir, saveTrunk; int passes = 0; bool defaults = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -532,6 +633,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
+    else if (!strcmp(argv[i], "--save-trunk") || !strcmp(argv[i], "--save-trunk=int8")) saveTrunk = "int8";   // the trunk's latents, int8-b32
+    else if (!strcmp(argv[i], "--save-trunk=f32")) saveTrunk = "f32";   // ...and their float32 tensors beside them
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
@@ -569,6 +672,7 @@ static int foldMain(int argc, char** argv) {
       // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's - holds the same records
       // quantised with a scale each, which the loader decodes on the device: the same walk)
       if (base.size() > 5 && !base.compare(base.size() - 5, 5, ".int8")) base.resize(base.size() - 5);
+      TRUNK_MODEL = base;
       // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
       const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
                                            : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
@@ -588,7 +692,7 @@ static int foldMain(int argc, char** argv) {
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
   if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, saveTrunk};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -667,6 +771,8 @@ static int foldMain(int argc, char** argv) {
         }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
+        else if (f == "--save-trunk" || f == "--save-trunk=int8") j.saveTrunk = "int8";
+        else if (f == "--save-trunk=f32") j.saveTrunk = "f32";
         else if (inputsWindowFlag(f.c_str())) {}
         else if (msaDrawFlag(f.c_str())) {}
         else if (f == "--profile") j.profile = true;
@@ -679,7 +785,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                          "--passes, --defaults, --msa-draw, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "--passes, --defaults, --msa-draw, the sampler's, --frames, --save-trunk, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
         }
