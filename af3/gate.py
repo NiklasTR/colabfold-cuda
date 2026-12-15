@@ -7,11 +7,13 @@ case again on one resident server a model, as the worker does, and holds each to
     python3 af3/gate.py                    # check against the baseline
     python3 af3/gate.py --write            # re-record it (after a deliberate change)
     python3 af3/gate.py --only=boltz2,af3  # a subset
+    python3 af3/gate.py --only=ipsae       # ipSAE checks with synthetic PAE
     python3 af3/gate.py --tmp=<dir>        # its folds' files there (default /tmp/af3-gate)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
 import json
+import math
 import os
 import re
 import subprocess
@@ -42,6 +44,7 @@ SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits
 TOL_RMSD, TOL_PLDDT = 0.05, 0.5
+TOL_IPSAE = 1e-4
 
 
 def chain_sequence(pdb, chain):
@@ -105,15 +108,82 @@ def cases():
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",
                     [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
-                    [crystal_1brs, "A,D"]))
+                    [crystal_1brs, "A,D"], None, ("A", "B")))
     return out
 
 
-def run(name, model, inputs, fold, ref, codes=None):
+def pair_ipsae(confidence, pair):
+    """Dunbrack directional ipSAE for two protein chains with one token per residue.
+
+    https://doi.org/10.1101/2025.02.10.637595
+    """
+    chains, pae = confidence["token_chain_ids"], confidence["pae"]
+    indices = {chain: [i for i, label in enumerate(chains) if label == chain] for chain in pair}
+    if not all(indices.values()):
+        raise ValueError(f"missing protein chain in {pair}")
+    if len(pae) != len(chains) or any(len(row) != len(chains) for row in pae):
+        raise ValueError("PAE dimensions do not match token chain IDs")
+    scores = {}
+    for first, second in (pair, pair[::-1]):
+        best = 0.0
+        for i in indices[first]:
+            errors = [pae[i][j] for j in indices[second]]
+            if any(not 0 <= error < math.inf for error in errors):
+                raise ValueError(f"invalid interface PAE in row {i}")
+            errors = [error for error in errors if error < 10.0]
+            if errors:
+                count = len(errors)
+                d0 = max(1.0, 1.24 * (max(count, 26) - 15) ** (1 / 3) - 1.8)
+                score = math.fsum(1 / (1 + (error / d0) ** 2) for error in errors) / count
+                best = max(best, score)
+        scores[f"{first}->{second}"] = best
+    return scores
+
+
+def ipsae_agrees(got, want):
+    return got.keys() == want.keys() and all(
+        abs(got[direction] - score) <= TOL_IPSAE for direction, score in want.items()
+    )
+
+
+def ipsae_checks():
+    """Fixed synthetic inputs exercise the PAE cutoff and per-anchor scale."""
+    cases = (
+        ("direction and token order", ["B", "A", "B", "A"],
+         [[0, 8, 0, 10], [1, 0, 3, 0], [0, 4, 0, 20], [2, 0, 10, 0]],
+         {"A->B": 0.3, "B->A": 1 / 17}),
+        ("no pairs below cutoff", ["A", "B"], [[0, 10], [12, 0]], {"A->B": 0.0, "B->A": 0.0}),
+        ("large interface", ["A"] + ["B"] * 42, [[0] + [2] * 42] + [[9] + [30] * 42 for _ in range(42)],
+         {"A->B": 1 / (1 + (2 / 1.92) ** 2), "B->A": 1 / 82}),
+        ("different partner counts", ["A", "A"] + ["B"] * 42,
+         [[0, 0] + [3] * 42, [0, 0, 1.5] + [30] * 41] + [[9, 30] + [30] * 42 for _ in range(42)],
+         {"A->B": 1 / (1 + 1.5 ** 2), "B->A": 1 / 82}),
+    )
+    for name, chains, pae, expected in cases:
+        got = pair_ipsae({"token_chain_ids": chains, "pae": pae}, ("A", "B"))
+        if got.keys() != expected.keys() or any(
+            not math.isclose(got[direction], score, rel_tol=0, abs_tol=1e-12)
+            for direction, score in expected.items()
+        ):
+            return f"{name} expected {expected}, got {got}"
+    baseline = {"A->B": 0.3, "B->A": 0.05}
+    if not ipsae_agrees({"A->B": 0.30005, "B->A": 0.05}, baseline):
+        return "rejected an in-tolerance ipSAE change"
+    if ipsae_agrees({"A->B": 0.3, "B->A": 0.0502}, baseline):
+        return "accepted an out-of-tolerance ipSAE change"
+    if ipsae_agrees({"A->B": 0.3}, baseline):
+        return "accepted a missing ipSAE direction"
+    return None
+
+
+def run(name, model, inputs, fold, ref, codes=None, ipsae_pair=None):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
     if os.path.exists(pdb):
         os.remove(pdb)
+    confidence_path = os.path.splitext(pdb)[0] + "_confidences.json"
+    if ipsae_pair and os.path.exists(confidence_path):
+        os.remove(confidence_path)
     cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
@@ -132,6 +202,12 @@ def run(name, model, inputs, fold, ref, codes=None):
         for cls in ("ligand", "nucleic"):
             v = re.search(cls + r" ([\d.]+)", b)
             if v: got[cls] = float(v.group(1))
+    if ipsae_pair:
+        try:
+            with open(confidence_path) as stream:
+                got["ipsae"] = pair_ipsae(json.load(stream), ipsae_pair)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            return {"error": f"ipSAE confidence output: {error}"}
     return got
 
 
@@ -205,12 +281,15 @@ def main():
     only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     failed = 0
+    if not only or "ipsae" in only:
+        problem = ipsae_checks()
+        print(f"{'ipSAE':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
+        failed += problem is not None
     for case in cases():
-        name, model, inputs, fold, ref = case[:5]
-        codes = case[5] if len(case) > 5 else None
+        name, model = case[:2]
         if only and model not in only and name not in only:
             continue
-        got = run(name, model, inputs, fold, ref, codes)
+        got = run(*case)
         want = base.get(name)
         verdict = "recorded" if write else "NEW (no baseline)"
         if "error" in got:
@@ -220,11 +299,14 @@ def main():
             if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
                 if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+            if "ipsae" in want:
+                ok = ok and ipsae_agrees(got.get("ipsae", {}), want["ipsae"])
             verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
             failed += not ok
         if write and "error" not in got:
-            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic") if k in got}
+            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "ipsae") if k in got}
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
+        extra += "".join(f"ipSAE {direction} {score:.6f}  " for direction, score in got.get("ipsae", {}).items())
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
                                    f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict)
