@@ -2406,3 +2406,45 @@ On one resident server (`served_helico.py`: five jobs whose contact maps differ,
 is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
 `--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
 configuration difference, not carried state.
+
+## The native archive: `--out=<name>.parquet` (2026-12-16)
+
+**Why.** Fold campaigns wrapped cf-af3 in Python: `--save-embeddings` and the `.cif`/JSON outputs, read back and
+packed by variational_fitness_priors' `native_archives.py` into `vfp.affinity_fold.v1`, the trunk into
+`vfp.affinity_trunk.v1` by `trunk_codec.py`. On the MSA refold (GH200, 13,334 systems) that cost about 39 s a system for
+both models where the folds themselves take 0.5-2 s. cf-af3 now writes the archive itself (`af3/src/archive.cuh`,
+`af3/src/parquet.h`) and `fold.parquet` is the default output.
+
+**What v2 keeps from v1, and changes.** The same rows (an `evaluation` row, then one `fold` row a sample) and columns,
+with: `pae_u8` (expected PAE in 0.25 A codes, clipped at 255; madaba's `encode_pae`) for v1's `pae_f32`; `seed`; ipSAE
+both ways in `metrics` from the full-precision PAE (madaba's `dunbrack_ipsae`, `archive.cuh` `dunbrackIpsae`); no
+logits columns. The structure column is the `.cif` writer's output byte for byte (the samples go through the same
+writers, into a private folder beside the archive, removed when it is written). `--save-trunk` writes the
+microscaled trunk (int8 codes, a float16 scale a block of 32 channels), quantized on the card with `__fdiv_rn` so the
+codes are numpy's under `--use_fast_math`.
+
+**The Parquet writer** is ~400 lines: Thrift compact footer, one row group, one PLAIN page a column, optional fields,
+3-level lists, zstd through `dlopen` of libzstd (level 3) or uncompressed when there is none - no build dependency.
+Its unit test wrote every column type it uses (strings, binary, int32/64, lists of strings/ints/floats, structs, nulls,
+empty lists, a 100k string) and pyarrow read them back.
+
+**Resident server.** A served job resets `out` to `fold.parquet` and the archive flags to the server's, and the
+archive's `Job` lives inside one `runInput`: nothing of it outlives the job (the class of bug in CLAUDE.md).
+
+**Measured (GH200 120 GB, `sm_90a`, CUDA 13.0, main 80cf3d87 + this, 2026-12-16, Arrhenius job 6818927).**
+- Gate `--only=protenix2,boltz2` against the A100's baseline (no gh200-120gb file): passed (6mrr 1.507/0.580 A,
+  5caj-template 0.267 A).
+- Three MSA-refold systems (a linear peptide, a small molecule, a cyclic peptide with three binder entities) x both
+  models, the archive against the same fold's `--out=.cif --save-embeddings` outputs: structures byte-equal, atom
+  pLDDT within 0.0001, PAE within 0.120 A (the code's half step), ipSAE within 0.0006 of madaba's on the JSON PAE,
+  trunk codes and scales bit-identical to `trunk_codec.quantize_trunk` on the npy files. Against the refold's v1
+  archives (c394d46): every sample within 0.004 A RMSD, ipTM equal.
+- Throughput, 80 refold systems (mean 574 tokens): one process, 18.5 s a system for both models; four processes on the
+  card, 11.7 s (about 20 ms a token), the GPU 91% busy; eight run out of device memory (no `--memory`: its ballast
+  would take the card from the others).
+- Size, 500 tokens, one model's six samples: about 2.4 MB, of which PAE 73% and the mmCIF 22%. Repacking at zstd 19
+  saves 22% (14 s for 19 MB), at 9 saves 9% (0.7 s); coding each sample's PAE as its difference from the first sample's
+  halves the PAE but needs its own decoder - not taken.
+
+**Not done here.** No gate case folds to a `.parquet`; the archive's check is `af3/archive.py` and the campaign's
+smoke test (many_affinities `code/fold/native/archive_smoke.py`).

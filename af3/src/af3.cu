@@ -20,6 +20,8 @@
 #include "../../cpp/af3/src/scores.cuh"
 #include "confidence.cuh"
 #include "structural.cuh"
+#include "../../cpp/featurise/json.h"
+#include "archive.cuh"              // --out=<name>.parquet: the fold as one Parquet file
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
@@ -114,7 +116,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.parquet|fold.cif|fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -136,12 +138,13 @@ static int foldMain(int argc, char** argv) {
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
-  uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
+  uint64_t seed = 42; std::string out = "fold.parquet", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
   bool waitForever = false; // ...for as long as it takes: --wait-input=0, which the standalone mode passes - its featuriser
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
                             // queue can outlast any timeout
   double memoryGB = 0;
+  archive::Options archiveOpt;      // the archive's own (--out=*.parquet: archive.cuh)
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -167,6 +170,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
+    else if (int r = archive::archiveFlag(argv[i], archiveOpt)) { if (r < 0) return 1; }   // --save-trunk, --binder-chains, --system-id, --arm, --detail
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--seeds=", 8)) seedsArg = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
@@ -298,6 +302,29 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (inputs.size() > 1) out = outs[which];
+  // --out=<name>.parquet: the fold's archive (archive.cuh). Its samples are written by the writers a --out=*.cif fold uses,
+  // into a private folder beside the archive, then packed into it - `out` is that folder's fold.cif for the fold, and the
+  // archive's path again once this input is done
+  std::unique_ptr<archive::Job> arch;
+  struct KeepOut { std::string& o; const std::string v; ~KeepOut() { o = v; } } keepOut{ out, out };
+  if (archive::wanted(out)) {
+    if (saveEmbeddings || saveDistogram) {
+      fprintf(stderr, "--save-embeddings and --save-distogram write .npy files beside a structure: a .parquet archive keeps "
+                      "its trunk with --save-trunk\n");
+      return 1;
+    }
+    const std::string protocol = "{\"engine\": \"colabfold-cuda\", \"model\": " + archive::quote(family) + ", \"recycles\": " +
+      std::to_string(recycles) + ", \"steps\": " + std::to_string(steps) + ", \"samples\": " + std::to_string(samples) +
+      ", \"precision\": \"" + (fast ? "fast" : "exact") + "\", \"fp8_allowed\": " + (proc().noFp8 ? "false" : "true") + "}";
+    try { arch = std::make_unique<archive::Job>(out, archiveOpt, family, protocol); }
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+    out = arch->foldOut();
+  } else if (archiveOpt.trunk) {
+    fprintf(stderr, "--save-trunk keeps the trunk beside a .parquet archive (--out=<name>.parquet); beside a structure, "
+                    "--save-embeddings writes it as .npy\n");
+    return 1;
+  }
+  const bool keepTrunk = arch && archiveOpt.trunk;
   { const float* sm = M.f("batch.seqMask"); size_t k = M.len("batch.seqMask"); MASK_ALL_ONES = true;
     for (size_t i = 0; i < k; ++i) if (!(sm[i] > 0)) MASK_ALL_ONES = false; }
   seed = !seedGiven && M.has("job.seed") ? (uint64_t)M.meta("job.seed") : seedNow;   // the job's own modelSeeds[0]
@@ -315,6 +342,7 @@ static int foldMain(int argc, char** argv) {
   } else {
     seedList.push_back(seed);
   }
+  if (arch) try { arch->prepare(seedList); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
@@ -716,8 +744,8 @@ static int foldMain(int argc, char** argv) {
       t.pair = whole; t.shardLo = -1; t.shardRows = 0;        // (the whole pair's view; the slab stays in t.zS)
       GRAPHS = true;
     }
-    TRUNK_PAIR16 = t.p16 && !saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t));
-    if (sharded(t) && (saveEmbeddings || saveDistogram)) { fprintf(stderr, "a sharded pair: no --save-embeddings or --save-distogram yet\n"); return 1; }
+    TRUNK_PAIR16 = t.p16 && !(saveEmbeddings || keepTrunk) && (pairStays16(t.n, t.C, fast, keep16) || sharded(t));
+    if (sharded(t) && (saveEmbeddings || saveDistogram || keepTrunk)) { fprintf(stderr, "a sharded pair: no --save-embeddings, --save-distogram or --save-trunk yet\n"); return 1; }
     if (!TRUNK_PAIR16) pairToF32(t);  // (a bf16 trunk's pair, for the heads, the sampler and the confidence head)
     else if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }   // (pairToF32's other half)
     releaseConcatCopies(); memReport("trunk");
@@ -738,6 +766,9 @@ static int foldMain(int argc, char** argv) {
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
     std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
     auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
+    // --save-trunk: the trunk's single and pair, quantized on the card into the archive's trunk file (archive.cuh)
+    if (keepTrunk) try { arch->trunk(seedGroups[gi], t.single, t.pair, t.n, t.Cs, t.C); }
+                   catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
     if ((saveEmbeddings || saveDistogram) && out != "/dev/null") {
       std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
         ? out.substr(0, out.size() - 4) : out;
@@ -852,7 +883,7 @@ static int foldMain(int argc, char** argv) {
     // seeds), and the scores to <out>_ranking_scores.csv.
     std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
-    bool many = seedList.size() > 1 || samples > 1;
+    bool many = arch || seedList.size() > 1 || samples > 1;     // (an archive holds every sample, one or many)
     // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
     // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
     // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
@@ -1191,7 +1222,7 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, ap = arch.get()] {
         dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
@@ -1199,6 +1230,7 @@ static int foldMain(int argc, char** argv) {
         if (dp->path != "/dev/null")
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                            dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+        if (ap) ap->sample(dp->sd, dp->sk, dp->path, order, dp->ck.plddt, dp->ck.pae, dp->xk);   // (into the archive)
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
@@ -1259,6 +1291,7 @@ static int foldMain(int argc, char** argv) {
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
     if (profiling) prof::stop(40);
+    if (arch) try { arch->finish(bestSeed); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
@@ -1283,8 +1316,10 @@ static int foldMain(int argc, char** argv) {
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string msaDraw0 = MSA_DRAW;
+    const archive::Options archive0 = archiveOpt;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
-      steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
+      steps = steps0; recycles = recycles0; samples = samples0; out = "fold.parquet"; SAMPLER_SIGMA_MAX = sigmaMax0;
+      archiveOpt = archive0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
@@ -1307,6 +1342,7 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
+        else if (int r = archive::archiveFlag(f, archiveOpt)) { if (r < 0) return 1; }   // (a job's archive: its own)
         else if (f == "--fold") {}
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == fast) {
@@ -1318,7 +1354,7 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, the archive's --binder-chains, --system-id, --arm, --detail); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
@@ -1372,6 +1408,16 @@ int main(int argc, char** argv) {
     mg::launch(world);
   }
   lf::standalone::WIDE_TOKENS = true;
-  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
+  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    // the default output is the archive (archive.cuh), as a featurised input's is (foldMain): --out=fold.parquet where the
+    // command names none - before the front end, whose own default (cpp/featurise/standalone.h, shared) is fold.pdb
+    bool named = false;
+    for (int i = 1; i < argc; ++i) named |= !strncmp(argv[i], "--out=", 6);
+    static char defaultOut[] = "--out=fold.parquet";
+    std::vector<char*> args(argv, argv + argc);
+    if (!named && argc >= 2 && strcmp(argv[1], "-h") && strcmp(argv[1], "--help")) args.push_back(defaultOut);
+    args.push_back(nullptr);
+    return lf::standalone::main("af3", (int)args.size() - 1, args.data(), foldMain);
+  }
   return foldMain(argc, argv);
 }

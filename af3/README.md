@@ -152,7 +152,7 @@ than fetched. Folds are byte-identical either way.
 | flag | default | |
 |---|---|---|
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
-| `--out=<path>` | `fold.pdb` | a `.cif` name writes mmCIF |
+| `--out=<path>` | `fold.parquet` | the fold's archive, every sample in one Parquet file (see [The archive](#the-archive)); a `.cif` name writes mmCIF, a `.pdb` name PDB, each with its JSON files |
 | `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score |
 | `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
 | `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
@@ -164,7 +164,9 @@ than fetched. Folds are byte-identical either way.
 | `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5, Protenix-2 and OpenDDE 10 passes (`--recycles=9`) / 5, all 200 steps. Any other model is refused by name |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
-| `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
+| `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)); beside a structure, not an archive |
+| `--save-trunk` | | with an archive: the trunk's single and pair beside it, in madaba's microscaled int8 form (see [The archive](#the-archive)) |
+| `--binder-chains=A[,B]`, `--system-id=`, `--arm=`, `--detail=<json>` | the first chain; the archive's name; the model; | the archive's binder (its ipSAE and token split), its identity, and keys added to its `evaluation_detail` |
 | `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
@@ -193,11 +195,36 @@ than fetched. Folds are byte-identical either way.
   `./cf-af3 --server=<dir> --job=... --out=...` then hands its input to the server, waits, and exits with the
   server's status - 6MRR in 0.46-0.52 s a command, against ~1.5 s starting both each time. A served job may set
   `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`,
-  `--save-*`, `--chai-second-order`, `--motif` and `--frames`; any other flag, another model or precision, or a
+  `--save-*`, `--chai-second-order`, `--motif`, `--frames` and the archive's flags; any other flag, another model or precision, or a
   server that is not running is refused. The outputs are byte-identical either way.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
   size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near
   the card's limit may be refused though it folds alone.
+
+## The archive
+
+`--out=<name>.parquet` (the default, `fold.parquet`) writes the fold as one Parquet file, schema `vfp.affinity_fold.v2`:
+every sample's structure and confidences, the file a fold campaign keeps. `python3 af3/archive.py <name>.parquet` checks
+one and prints its scores; its `read`, `pae` and `token_xyz` decode it.
+
+| row | columns |
+|---|---|
+| every row | `record`, `system_id` (`--system-id`, else the file's name), `arm` (`--arm`, else the model), `binder_chains` and `target_chains` (`--binder-chains`, else the first chain is the binder), `binder_tokens`, `target_tokens`, `n_tokens` |
+| the first: `evaluation` | `evaluation_detail` (JSON: the fold's settings, its seeds, the binary's SHA-256, `SLURM_JOB_ID`, and `--detail`'s keys), `token_chain`, `token_residue`, `token_atom` |
+| one `fold` a sample | `sample` (0, 1, ... seed by seed), `seed`, `structure` (the mmCIF a `.cif` fold writes, byte for byte), `structure_format`, `metrics`, `plddt` (a token), `atom_plddt` (the structure's atoms in order), `token_xyz_f32`, `pae_u8` |
+
+- `metrics` is the sample's `summary_confidences.json` with `mean_plddt` on 0-1, and the two ipSAE directions
+  `bt_ipsae_dunbrack` and `tb_ipsae_dunbrack` (Dunbrack 2025; madaba's `dunbrack_ipsae`) from the full-precision PAE.
+- `pae_u8` is the expected PAE as uint8 codes of 0.25 A (madaba's `encode_pae`), tokens x tokens: under half a
+  percent of a float32 matrix's error budget at an eighth of the bytes - a 757-token fold's six samples are 2 MB, not 7.
+- Every pLDDT is on 0-1. A token's representative atom - its only atom, else CA, else C1' - gives `plddt` and
+  `token_xyz_f32` (float32, tokens x 3); a fold with a token that has none leaves both null.
+- `--save-trunk` adds `<name>.trunk.parquet` (`vfp.affinity_trunk.v1`): the trunk's last single and pair (the best
+  sample's seed) as int8 codes with a float16 scale a block of 32 channels (madaba's `quantize_trunk`, bit for bit),
+  in `trunk_{s,z}_q8` and `trunk_{s,z}_scale`. Without it no trunk is kept.
+
+The samples are written by the same writers as a `.cif` fold's, into a private folder beside the archive
+(`.<name>.parquet.parts-XXXXXX`, removed once the archive is written; a fold that dies leaves it).
 
 ## Output
 
